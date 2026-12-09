@@ -1,10 +1,10 @@
 name: app_resource_monitor
-description: A lightweight Dart package to monitor your app's own **CPU**, **GPU**, and **RAM** usage.
+description: A lightweight Dart package to monitor your app's own CPU, GPU, and RAM usage.
 version: 0.1.0
 repository: https://github.com/jpangestu/app_resource_monitor
 
 environment:
-  sdk: ^3.3.0
+  sdk: ^3.8.0
 
 platforms:
   windows:

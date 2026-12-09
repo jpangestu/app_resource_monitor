@@ -1,4 +1,4 @@
-// ignore_for_file: camel_case_types
+// ignore_for_file: camel_case_types, public_member_api_docs
 
 import 'dart:ffi';
 
@@ -17,8 +17,7 @@ import 'dart:ffi';
 //      [out] LPFILETIME lpKernelTime,
 //      [out] LPFILETIME lpUserTime
 //    );
-// 3. FILETIME struct (or Uint64 pointer)
-//    https://learn.microsoft.com/en-us/windows/win32/api/minwinbase/ns-minwinbase-filetime
+// 3. LPFILETIME / Uint64 pointers for process execution times
 //
 // What we get from this api (that we care about) are:
 // - KernelTime: Time the process spent executing in Windows kernel-mode (100-nanosecond units).
@@ -37,32 +36,22 @@ typedef GetCurrentProcessNative = IntPtr Function();
 typedef GetCurrentProcessDart = int Function();
 
 // BOOL GetProcessTimes(HANDLE hProcess, LPFILETIME lpCreationTime, LPFILETIME lpExitTime, LPFILETIME lpKernelTime, LPFILETIME lpUserTime);
-typedef GetProcessTimesNative = Int32 Function(
-  IntPtr hProcess,
-  Pointer<Uint64> lpCreationTime,
-  Pointer<Uint64> lpExitTime,
-  Pointer<Uint64> lpKernelTime,
-  Pointer<Uint64> lpUserTime,
-);
-typedef GetProcessTimesDart = int Function(
-  int hProcess,
-  Pointer<Uint64> lpCreationTime,
-  Pointer<Uint64> lpExitTime,
-  Pointer<Uint64> lpKernelTime,
-  Pointer<Uint64> lpUserTime,
-);
-
-/// Represents a 64-bit value holding the number of 100-nanosecond intervals since January 1, 1601.
-final class FILETIME extends Struct {
-  @Uint32()
-  external int dwLowDateTime;
-
-  @Uint32()
-  external int dwHighDateTime;
-
-  /// Combines low and high 32-bit parts into a single 64-bit integer.
-  int get value => (dwHighDateTime << 32) | dwLowDateTime;
-}
+typedef GetProcessTimesNative =
+    Int32 Function(
+      IntPtr hProcess,
+      Pointer<Uint64> lpCreationTime,
+      Pointer<Uint64> lpExitTime,
+      Pointer<Uint64> lpKernelTime,
+      Pointer<Uint64> lpUserTime,
+    );
+typedef GetProcessTimesDart =
+    int Function(
+      int hProcess,
+      Pointer<Uint64> lpCreationTime,
+      Pointer<Uint64> lpExitTime,
+      Pointer<Uint64> lpKernelTime,
+      Pointer<Uint64> lpUserTime,
+    );
 
 // ================================================================================================
 // Memory
@@ -78,7 +67,7 @@ final class FILETIME extends Struct {
 //    );
 // 2. GetCurrentProcess (already defined above)
 //    https://learn.microsoft.com/en-us/windows/win32/api/processthreadsapi/nf-processthreadsapi-getcurrentprocess
-// 3. PROCESS_MEMORY_COUNTERS_EX2
+// 3. PROCESS_MEMORY_COUNTERS_EX / PROCESS_MEMORY_COUNTERS_EX2
 //    https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex2
 // 4. GlobalMemoryStatusEx
 //    https://learn.microsoft.com/en-us/windows/win32/api/sysinfoapi/nf-sysinfoapi-globalmemorystatusex
@@ -95,24 +84,64 @@ final class FILETIME extends Struct {
 // - Total Physical RAM: Total installed physical RAM on the system (ullTotalPhys).
 
 // BOOL GetProcessMemoryInfo(HANDLE hProcess, PPROCESS_MEMORY_COUNTERS ppsmemCounters, DWORD cb);
-typedef GetProcessMemoryInfoNative = Int32 Function(
-  IntPtr hProcess,
-  Pointer<PROCESS_MEMORY_COUNTERS_EX2> ppsmemCounters,
-  Uint32 cb,
-);
-typedef GetProcessMemoryInfoDart = int Function(
-  int hProcess,
-  Pointer<PROCESS_MEMORY_COUNTERS_EX2> ppsmemCounters,
-  int cb,
-);
+typedef GetProcessMemoryInfoNative =
+    Int32 Function(
+      IntPtr hProcess,
+      Pointer<PROCESS_MEMORY_COUNTERS_EX2> ppsmemCounters,
+      Uint32 cb,
+    );
+typedef GetProcessMemoryInfoDart =
+    int Function(
+      int hProcess,
+      Pointer<PROCESS_MEMORY_COUNTERS_EX2> ppsmemCounters,
+      int cb,
+    );
 
 // BOOL GlobalMemoryStatusEx(LPMEMORYSTATUSEX lpBuffer);
-typedef GlobalMemoryStatusExNative = Int32 Function(
-  Pointer<MEMORYSTATUSEX> lpBuffer,
-);
-typedef GlobalMemoryStatusExDart = int Function(
-  Pointer<MEMORYSTATUSEX> lpBuffer,
-);
+typedef GlobalMemoryStatusExNative =
+    Int32 Function(Pointer<MEMORYSTATUSEX> lpBuffer);
+typedef GlobalMemoryStatusExDart =
+    int Function(Pointer<MEMORYSTATUSEX> lpBuffer);
+
+/// Extended memory statistics for a process (Windows XP / Server 2003+).
+/// https://learn.microsoft.com/en-us/windows/win32/api/psapi/ns-psapi-process_memory_counters_ex
+final class PROCESS_MEMORY_COUNTERS_EX extends Struct {
+  /// Size of this struct in bytes (`sizeOf<PROCESS_MEMORY_COUNTERS_EX>()`).
+  @Uint32()
+  external int cb;
+
+  @Uint32()
+  external int pageFaultCount;
+
+  @Size()
+  external int peakWorkingSetSize;
+
+  /// RSS / Working Set Size in bytes (physical RAM, including shared libraries).
+  @Size()
+  external int workingSetSize;
+
+  @Size()
+  external int quotaPeakPagedPoolUsage;
+
+  @Size()
+  external int quotaPagedPoolUsage;
+
+  @Size()
+  external int quotaPeakNonPagedPoolUsage;
+
+  @Size()
+  external int quotaNonPagedPoolUsage;
+
+  @Size()
+  external int pagefileUsage;
+
+  @Size()
+  external int peakPagefileUsage;
+
+  /// Committed memory in bytes (Private commit charge).
+  @Size()
+  external int privateUsage;
+}
 
 final class PROCESS_MEMORY_COUNTERS_EX2 extends Struct {
   /// Size of this struct in bytes (`sizeOf<PROCESS_MEMORY_COUNTERS_EX2>()`).
@@ -250,58 +279,82 @@ final class MEMORYSTATUSEX extends Struct {
 
 // PDH (pdh.dll) FFI Typedefs
 
-typedef PdhOpenQueryWNative = Int32 Function(
-  Pointer<NativeType> szDataSource,
-  IntPtr dwUserData,
-  Pointer<IntPtr> phQuery,
-);
-typedef PdhOpenQueryWDart = int Function(
-  Pointer<NativeType> szDataSource,
-  int dwUserData,
-  Pointer<IntPtr> phQuery,
-);
+typedef PdhOpenQueryWNative =
+    Int32 Function(
+      Pointer<NativeType> szDataSource,
+      IntPtr dwUserData,
+      Pointer<IntPtr> phQuery,
+    );
+typedef PdhOpenQueryWDart =
+    int Function(
+      Pointer<NativeType> szDataSource,
+      int dwUserData,
+      Pointer<IntPtr> phQuery,
+    );
 
-typedef PdhAddEnglishCounterWNative = Int32 Function(
-  IntPtr hQuery,
-  Pointer<Uint16> szFullCounterPath,
-  IntPtr dwUserData,
-  Pointer<IntPtr> phCounter,
-);
-typedef PdhAddEnglishCounterWDart = int Function(
-  int hQuery,
-  Pointer<Uint16> szFullCounterPath,
-  int dwUserData,
-  Pointer<IntPtr> phCounter,
-);
+typedef PdhAddEnglishCounterWNative =
+    Int32 Function(
+      IntPtr hQuery,
+      Pointer<Uint16> szFullCounterPath,
+      IntPtr dwUserData,
+      Pointer<IntPtr> phCounter,
+    );
+typedef PdhAddEnglishCounterWDart =
+    int Function(
+      int hQuery,
+      Pointer<Uint16> szFullCounterPath,
+      int dwUserData,
+      Pointer<IntPtr> phCounter,
+    );
 
 typedef PdhCollectQueryDataNative = Int32 Function(IntPtr hQuery);
 typedef PdhCollectQueryDataDart = int Function(int hQuery);
 
-typedef PdhGetFormattedCounterArrayWNative = Int32 Function(
-  IntPtr hCounter,
-  Uint32 dwFormat,
-  Pointer<Uint32> lpdwBufferSize,
-  Pointer<Uint32> lpdwItemCount,
-  Pointer<PDH_FMT_COUNTERVALUE_ITEM_W> itemBuffer,
-);
-typedef PdhGetFormattedCounterArrayWDart = int Function(
-  int hCounter,
-  int dwFormat,
-  Pointer<Uint32> lpdwBufferSize,
-  Pointer<Uint32> lpdwItemCount,
-  Pointer<PDH_FMT_COUNTERVALUE_ITEM_W> itemBuffer,
-);
+typedef PdhGetFormattedCounterArrayWNative =
+    Int32 Function(
+      IntPtr hCounter,
+      Uint32 dwFormat,
+      Pointer<Uint32> lpdwBufferSize,
+      Pointer<Uint32> lpdwItemCount,
+      Pointer<PDH_FMT_COUNTERVALUE_ITEM_W> itemBuffer,
+    );
+typedef PdhGetFormattedCounterArrayWDart =
+    int Function(
+      int hCounter,
+      int dwFormat,
+      Pointer<Uint32> lpdwBufferSize,
+      Pointer<Uint32> lpdwItemCount,
+      Pointer<PDH_FMT_COUNTERVALUE_ITEM_W> itemBuffer,
+    );
 
 typedef PdhCloseQueryNative = Int32 Function(IntPtr hQuery);
 typedef PdhCloseQueryDart = int Function(int hQuery);
 
-/// Counter item holding the engine instance name, status, and formatted double percentage.
-final class PDH_FMT_COUNTERVALUE_ITEM_W extends Struct {
-  external Pointer<Uint16> szName;
-
-  @Uint32()
-  external int cStatus;
+/// Union holding the formatted PDH counter value.
+final class PDH_FMT_COUNTERVALUE_UNION extends Union {
+  @Int32()
+  external int longValue;
 
   @Double()
   external double doubleValue;
+
+  @Int64()
+  external int largeValue;
+
+  external Pointer<Uint16> wideStringValue;
+}
+
+/// Formatted counter value returned by PDH APIs.
+final class PDH_FMT_COUNTERVALUE extends Struct {
+  @Uint32()
+  external int cStatus;
+
+  external PDH_FMT_COUNTERVALUE_UNION value;
+}
+
+/// Counter item holding the engine instance name and formatted value.
+final class PDH_FMT_COUNTERVALUE_ITEM_W extends Struct {
+  external Pointer<Uint16> szName;
+
+  external PDH_FMT_COUNTERVALUE fmtValue;
 }

@@ -2,69 +2,29 @@ import 'dart:ffi';
 import 'dart:io' show Platform, ProcessInfo, pid;
 import 'dart:math' as math;
 
+import '../app_resource_monitor.dart';
 import '../app_resource_monitor_platform_interface.dart';
+import '../resource_metrics.dart';
 import 'win_binding.dart';
 
-// Internal Kernel32 Helpers (Memory Allocation)
-typedef _LocalAllocNative = Pointer<NativeType> Function(
-  Uint32 uFlags,
-  IntPtr uBytes,
-);
-typedef _LocalAllocDart = Pointer<NativeType> Function(int uFlags, int uBytes);
+// Internal CRT Helpers (Calling-convention-safe __cdecl allocation/free)
+typedef _CallocNative = Pointer<NativeType> Function(Size count, Size size);
+typedef _CallocDart = Pointer<NativeType> Function(int count, int size);
 
-typedef _LocalFreeNative = Pointer<NativeType> Function(
-  Pointer<NativeType> hMem,
-);
-typedef _LocalFreeDart = Pointer<NativeType> Function(Pointer<NativeType> hMem);
-
-/// Combined contiguous native buffer holding CPU times (32B) + Memory Counters (96B).
-final class _CpuMemoryBuffer extends Struct {
-  @Uint64()
-  external int creationTime;
-
-  @Uint64()
-  external int exitTime;
-
-  @Uint64()
-  external int kernelTime;
-
-  @Uint64()
-  external int userTime;
-
-  external PROCESS_MEMORY_COUNTERS_EX2 memCounters;
-}
-
-/// Scratch memory layout for PDH handles and array size/count outputs (40 bytes).
-final class _PdhScratch extends Struct {
-  @IntPtr()
-  external int hQuery;
-
-  @IntPtr()
-  external int hCounterUsage;
-
-  @IntPtr()
-  external int hCounterDedicated;
-
-  @IntPtr()
-  external int hCounterShared;
-
-  @Uint32()
-  external int dwBufferSize;
-
-  @Uint32()
-  external int dwItemCount;
-}
+typedef _FreeNative = Void Function(Pointer<NativeType> ptr);
+typedef _FreeDart = void Function(Pointer<NativeType> ptr);
 
 /// Windows implementation of [AppResourceMonitor] using Kernel32 and PDH via `dart:ffi`.
 final class WinResourceMonitor extends AppResourceMonitorPlatform
     implements Finalizable {
+  /// Creates a Windows resource monitor backed by Kernel32 and PDH FFI bindings.
   WinResourceMonitor() {
     _init();
   }
 
-  static const int _lmemZeroInit = 0x0040;
-  static const int _minSampleWindowUs = 100000; // 100 ms
+  static const int _minSampleWindowUs = 50000; // 50 ms
   static const int _pdhFmtDouble = 0x00000200;
+  static const int _pdhFmtLarge = 0x00000400;
   static const int _pdhMoreData = 0x800007D2;
   static const int _maxGpuItemBufferBytes = 4 * 1024 * 1024; // 4 MB safety cap
 
@@ -72,18 +32,29 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
   final Stopwatch _stopwatch = Stopwatch();
 
   bool _initialized = false;
+  bool _disposed = false;
   int _currentProcessHandle = 0;
   int _totalSystemRamBytes = 0;
 
-  // Kernel32 memory buffer & finalizer
-  Pointer<_CpuMemoryBuffer>? _buffer;
-  NativeFinalizer? _finalizer;
+  // Memory counter struct capability probing (EX2 on Win11/10-22H2+, EX fallback)
+  int _memCountersCbSize = sizeOf<PROCESS_MEMORY_COUNTERS_EX2>();
+  bool _supportsMemCountersEx2 = true;
+
+  // CRT allocator & __cdecl finalizer
+  _CallocDart? _calloc;
+  _FreeDart? _free;
+  NativeFinalizer? _memFinalizer;
+
+  // Native buffers for CPU times & Memory counters
+  Pointer<Uint64>? _cpuTimesPtr;
+  final Object _cpuTimesToken = Object();
+
+  Pointer<PROCESS_MEMORY_COUNTERS_EX2>? _memCountersPtr;
+  final Object _memCountersToken = Object();
 
   // Kernel32 function pointers
   GetProcessTimesDart? _getProcessTimes;
   GetProcessMemoryInfoDart? _getProcessMemoryInfo;
-  _LocalAllocDart? _localAlloc;
-  _LocalFreeDart? _localFree;
 
   // CPU timing state
   int _lastCpuTimeUs = 0;
@@ -97,10 +68,15 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
   int _lastGpuDedicatedBytes = 0;
   int _lastGpuSharedBytes = 0;
 
-  Pointer<_PdhScratch>? _gpuScratchPtr;
-  final Object _gpuScratchToken = Object();
+  int _hQuery = 0;
+  int _hCounterUsage = 0;
+  int _hCounterDedicated = 0;
+  int _hCounterShared = 0;
 
-  NativeFinalizer? _pdhQueryFinalizer;
+  Pointer<Uint32>? _pdhCountsPtr;
+  final Object _pdhCountsToken = Object();
+
+  Finalizer<int>? _pdhQueryFinalizer;
   final Object _pdhQueryToken = Object();
 
   Pointer<PDH_FMT_COUNTERVALUE_ITEM_W>? _gpuItemBuffer;
@@ -111,57 +87,117 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
   PdhGetFormattedCounterArrayWDart? _pdhGetFormattedCounterArray;
   PdhCloseQueryDart? _pdhCloseQuery;
 
+  @override
+  bool get isDisposed => _disposed;
+
+  @override
+  bool get isGpuSupported => !_disposed && _gpuInitialized;
+
+  DynamicLibrary _openCrt() {
+    try {
+      return DynamicLibrary.open('ucrtbase.dll');
+    } catch (_) {
+      return DynamicLibrary.open('msvcrt.dll');
+    }
+  }
+
   void _init() {
     if (!Platform.isWindows) return;
     try {
+      final crt = _openCrt();
+      final calloc = crt.lookupFunction<_CallocNative, _CallocDart>('calloc');
+      final freePtr = crt.lookup<NativeFinalizerFunction>('free');
+      final free = crt.lookupFunction<_FreeNative, _FreeDart>('free');
+      _calloc = calloc;
+      _free = free;
+      _memFinalizer = NativeFinalizer(freePtr);
+
       final kernel32 = DynamicLibrary.open('kernel32.dll');
 
       final getCurrentProcess = kernel32
           .lookupFunction<GetCurrentProcessNative, GetCurrentProcessDart>(
-        'GetCurrentProcess',
-      );
-      _getProcessTimes =
-          kernel32.lookupFunction<GetProcessTimesNative, GetProcessTimesDart>(
-        'GetProcessTimes',
-      );
-      _getProcessMemoryInfo = kernel32.lookupFunction<
-          GetProcessMemoryInfoNative,
-          GetProcessMemoryInfoDart>('K32GetProcessMemoryInfo');
-      final globalMemoryStatusEx = kernel32.lookupFunction<
-          GlobalMemoryStatusExNative,
-          GlobalMemoryStatusExDart>('GlobalMemoryStatusEx');
-      final localAlloc = kernel32
-          .lookupFunction<_LocalAllocNative, _LocalAllocDart>('LocalAlloc');
-      final localFreePtr =
-          kernel32.lookup<NativeFinalizerFunction>('LocalFree');
-      final localFree = kernel32
-          .lookupFunction<_LocalFreeNative, _LocalFreeDart>('LocalFree');
+            'GetCurrentProcess',
+          );
+      _getProcessTimes = kernel32
+          .lookupFunction<GetProcessTimesNative, GetProcessTimesDart>(
+            'GetProcessTimes',
+          );
+      _getProcessMemoryInfo = kernel32
+          .lookupFunction<GetProcessMemoryInfoNative, GetProcessMemoryInfoDart>(
+            'K32GetProcessMemoryInfo',
+          );
+      final globalMemoryStatusEx = kernel32
+          .lookupFunction<GlobalMemoryStatusExNative, GlobalMemoryStatusExDart>(
+            'GlobalMemoryStatusEx',
+          );
 
-      _localAlloc = localAlloc;
-      _localFree = localFree;
       _currentProcessHandle = getCurrentProcess();
 
-      // Allocate contiguous 128-byte buffer for CPU times + Memory counters
-      final bufferBytes = sizeOf<_CpuMemoryBuffer>();
-      final buf = localAlloc(
-        _lmemZeroInit,
-        bufferBytes,
-      ).cast<_CpuMemoryBuffer>();
-      if (buf.address == 0) return;
-      _buffer = buf;
+      // Allocate CPU times buffer (4 x Uint64 = 32 bytes)
+      final cpuTimesSize = sizeOf<Uint64>() * 4;
+      final cpuTimes = calloc(4, sizeOf<Uint64>()).cast<Uint64>();
+      if (cpuTimes.address == 0) {
+        dispose();
+        return;
+      }
+      _cpuTimesPtr = cpuTimes;
+      _memFinalizer!.attach(
+        this,
+        cpuTimes.cast(),
+        detach: _cpuTimesToken,
+        externalSize: cpuTimesSize,
+      );
 
-      _finalizer = NativeFinalizer(localFreePtr)
-        ..attach(this, buf.cast(), detach: this, externalSize: bufferBytes);
+      // Allocate memory counters buffer
+      final memSize = sizeOf<PROCESS_MEMORY_COUNTERS_EX2>();
+      final memCounters = calloc(
+        1,
+        memSize,
+      ).cast<PROCESS_MEMORY_COUNTERS_EX2>();
+      if (memCounters.address == 0) {
+        dispose();
+        return;
+      }
+      _memCountersPtr = memCounters;
+      _memFinalizer!.attach(
+        this,
+        memCounters.cast(),
+        detach: _memCountersToken,
+        externalSize: memSize,
+      );
 
-      // Query total physical RAM once using the memory counters region as scratch space
-      final memStatusPtr = _memCountersPtr.cast<MEMORYSTATUSEX>();
-      memStatusPtr.ref.dwLength = sizeOf<MEMORYSTATUSEX>();
-      if (globalMemoryStatusEx(memStatusPtr) != 0) {
-        _totalSystemRamBytes = memStatusPtr.ref.ullTotalPhys;
+      // Query total physical RAM once using a dedicated temporary MEMORYSTATUSEX buffer
+      final memStatusPtr = calloc(
+        1,
+        sizeOf<MEMORYSTATUSEX>(),
+      ).cast<MEMORYSTATUSEX>();
+      if (memStatusPtr.address != 0) {
+        try {
+          memStatusPtr.ref.dwLength = sizeOf<MEMORYSTATUSEX>();
+          if (globalMemoryStatusEx(memStatusPtr) != 0) {
+            _totalSystemRamBytes = memStatusPtr.ref.ullTotalPhys;
+          }
+        } finally {
+          free(memStatusPtr.cast());
+        }
       }
 
-      // Initialize the cb header for PROCESS_MEMORY_COUNTERS_EX2
-      _memCountersPtr.ref.cb = sizeOf<PROCESS_MEMORY_COUNTERS_EX2>();
+      // Probe PROCESS_MEMORY_COUNTERS_EX2 vs PROCESS_MEMORY_COUNTERS_EX support
+      memCounters.ref.cb = memSize;
+      if (_getProcessMemoryInfo!(_currentProcessHandle, memCounters, memSize) ==
+          0) {
+        final exSize = sizeOf<PROCESS_MEMORY_COUNTERS_EX>();
+        memCounters.ref.cb = exSize;
+        if (_getProcessMemoryInfo!(
+              _currentProcessHandle,
+              memCounters,
+              exSize,
+            ) !=
+            0) {
+          _memCountersCbSize = exSize;
+          _supportsMemCountersEx2 = false;
+        }
+      }
 
       _stopwatch.start();
 
@@ -171,7 +207,7 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
       _initialized = true;
 
       // Prime memory counters and CPU baseline
-      _updateMemoryCounters();
+      _updateMemoryCounters(force: true);
 
       if (!_resetCpu()) {
         dispose();
@@ -181,115 +217,133 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
     }
   }
 
-  void _initGpu() {
-    final localAlloc = _localAlloc;
-    final localFree = _localFree;
-    final finalizer = _finalizer;
-    if (localAlloc == null || localFree == null || finalizer == null) return;
+  Pointer<Uint16> _toUtf16(String s) {
+    final calloc = _calloc;
+    if (calloc == null) return nullptr;
+    final units = s.codeUnits;
+    final ptr = calloc(units.length + 1, sizeOf<Uint16>()).cast<Uint16>();
+    if (ptr.address == 0) return nullptr;
+    for (int i = 0; i < units.length; i++) {
+      ptr[i] = units[i];
+    }
+    return ptr;
+  }
 
+  int _addPdhCounter(
+    PdhAddEnglishCounterWDart addCounter,
+    int hQuery,
+    String path,
+    Pointer<IntPtr> outHandle,
+  ) {
+    final free = _free;
+    if (free == null) return 0;
+    final utf16Path = _toUtf16(path);
+    if (utf16Path.address == 0) return 0;
+    try {
+      outHandle.value = 0;
+      final status = addCounter(hQuery, utf16Path, 0, outHandle);
+      return status == 0 ? outHandle.value : 0;
+    } finally {
+      free(utf16Path.cast());
+    }
+  }
+
+  void _initGpu() {
+    final calloc = _calloc;
+    final free = _free;
+    final finalizer = _memFinalizer;
+    if (calloc == null || free == null || finalizer == null) return;
+
+    Pointer<IntPtr> outHandle = nullptr;
     try {
       final pdh = DynamicLibrary.open('pdh.dll');
-      final pdhCloseQueryPtr =
-          pdh.lookup<NativeFinalizerFunction>('PdhCloseQuery');
-      _pdhQueryFinalizer = NativeFinalizer(pdhCloseQueryPtr);
 
-      final pdhOpenQuery =
-          pdh.lookupFunction<PdhOpenQueryWNative, PdhOpenQueryWDart>(
-        'PdhOpenQueryW',
-      );
-      final pdhAddEnglishCounter = pdh.lookupFunction<
-          PdhAddEnglishCounterWNative,
-          PdhAddEnglishCounterWDart>('PdhAddEnglishCounterW');
+      final pdhOpenQuery = pdh
+          .lookupFunction<PdhOpenQueryWNative, PdhOpenQueryWDart>(
+            'PdhOpenQueryW',
+          );
+      final pdhAddEnglishCounter = pdh
+          .lookupFunction<
+            PdhAddEnglishCounterWNative,
+            PdhAddEnglishCounterWDart
+          >('PdhAddEnglishCounterW');
       _pdhCollectQueryData = pdh
           .lookupFunction<PdhCollectQueryDataNative, PdhCollectQueryDataDart>(
-        'PdhCollectQueryData',
-      );
-      _pdhGetFormattedCounterArray = pdh.lookupFunction<
-          PdhGetFormattedCounterArrayWNative,
-          PdhGetFormattedCounterArrayWDart>('PdhGetFormattedCounterArrayW');
-      _pdhCloseQuery =
-          pdh.lookupFunction<PdhCloseQueryNative, PdhCloseQueryDart>(
-        'PdhCloseQuery',
-      );
+            'PdhCollectQueryData',
+          );
+      _pdhGetFormattedCounterArray = pdh
+          .lookupFunction<
+            PdhGetFormattedCounterArrayWNative,
+            PdhGetFormattedCounterArrayWDart
+          >('PdhGetFormattedCounterArrayW');
+      final pdhCloseQuery = pdh
+          .lookupFunction<PdhCloseQueryNative, PdhCloseQueryDart>(
+            'PdhCloseQuery',
+          );
+      _pdhCloseQuery = pdhCloseQuery;
+      _pdhQueryFinalizer = Finalizer<int>((hQuery) => pdhCloseQuery(hQuery));
 
-      final scratchSize = sizeOf<_PdhScratch>();
-      final scratch = localAlloc(
-        _lmemZeroInit,
-        scratchSize,
-      ).cast<_PdhScratch>();
-      if (scratch.address == 0) return;
-      _gpuScratchPtr = scratch;
+      // Allocate scratch buffer for dwBufferSize & dwItemCount (2 x Uint32)
+      final countsSize = sizeOf<Uint32>() * 2;
+      final countsPtr = calloc(2, sizeOf<Uint32>()).cast<Uint32>();
+      if (countsPtr.address == 0) return;
+      _pdhCountsPtr = countsPtr;
       finalizer.attach(
         this,
-        scratch.cast(),
-        detach: _gpuScratchToken,
-        externalSize: scratchSize,
+        countsPtr.cast(),
+        detach: _pdhCountsToken,
+        externalSize: countsSize,
       );
 
-      final hQueryPtr = scratch.cast<IntPtr>();
-      if (pdhOpenQuery(nullptr, 0, hQueryPtr) != 0 || scratch.ref.hQuery == 0) {
+      outHandle = calloc(1, sizeOf<IntPtr>()).cast<IntPtr>();
+      if (outHandle.address == 0) {
         _disposeGpu();
         return;
       }
 
-      // Attach NativeFinalizer to the PDH query handle so Windows OS closes the session
-      // automatically even if dispose() is never called.
-      _pdhQueryFinalizer?.attach(
-        this,
-        Pointer.fromAddress(scratch.ref.hQuery),
-        detach: _pdhQueryToken,
-      );
-
-      Pointer<Uint16> toUtf16(String s) {
-        final units = s.codeUnits;
-        final ptr =
-            localAlloc(_lmemZeroInit, (units.length + 1) * 2).cast<Uint16>();
-        for (int i = 0; i < units.length; i++) {
-          ptr[i] = units[i];
-        }
-        return ptr;
+      if (pdhOpenQuery(nullptr, 0, outHandle) != 0 || outHandle.value == 0) {
+        _disposeGpu();
+        return;
       }
+      _hQuery = outHandle.value;
+
+      // Attach Dart Finalizer so PDH query handle is closed via __stdcall wrapper
+      // if dispose() is never called. Closure captures only pdhCloseQuery, never `this`.
+      _pdhQueryFinalizer?.attach(this, _hQuery, detach: _pdhQueryToken);
 
       // GPU Engine Utilization (% across 3D, Compute, Copy, etc.)
-      final pathUsage =
-          toUtf16('\\GPU Engine(pid_${pid}_*)\\Utilization Percentage');
-      final sUsage = pdhAddEnglishCounter(
-        scratch.ref.hQuery,
-        pathUsage,
-        0,
-        scratch.cast<IntPtr>() + 1,
+      _hCounterUsage = _addPdhCounter(
+        pdhAddEnglishCounter,
+        _hQuery,
+        '\\GPU Engine(pid_${pid}_*)\\Utilization Percentage',
+        outHandle,
       );
-      localFree(pathUsage.cast());
 
       // Dedicated GPU Video Memory (VRAM in bytes)
-      final pathDedicated =
-          toUtf16('\\GPU Process Memory(pid_${pid}_*)\\Dedicated Usage');
-      final sDedicated = pdhAddEnglishCounter(
-        scratch.ref.hQuery,
-        pathDedicated,
-        0,
-        scratch.cast<IntPtr>() + 2,
+      _hCounterDedicated = _addPdhCounter(
+        pdhAddEnglishCounter,
+        _hQuery,
+        '\\GPU Process Memory(pid_${pid}_*)\\Dedicated Usage',
+        outHandle,
       );
-      localFree(pathDedicated.cast());
 
       // Shared GPU Memory (in bytes)
-      final pathShared =
-          toUtf16('\\GPU Process Memory(pid_${pid}_*)\\Shared Usage');
-      final sShared = pdhAddEnglishCounter(
-        scratch.ref.hQuery,
-        pathShared,
-        0,
-        scratch.cast<IntPtr>() + 3,
+      _hCounterShared = _addPdhCounter(
+        pdhAddEnglishCounter,
+        _hQuery,
+        '\\GPU Process Memory(pid_${pid}_*)\\Shared Usage',
+        outHandle,
       );
-      localFree(pathShared.cast());
 
-      if (sUsage != 0 && sDedicated != 0 && sShared != 0) {
+      if (_hCounterUsage == 0 &&
+          _hCounterDedicated == 0 &&
+          _hCounterShared == 0) {
         _disposeGpu();
         return;
       }
 
-      final items = localAlloc(
-        _lmemZeroInit,
+      final items = calloc(
+        1,
         _gpuItemBufferBytes,
       ).cast<PDH_FMT_COUNTERVALUE_ITEM_W>();
       if (items.address == 0) {
@@ -304,24 +358,34 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
         externalSize: _gpuItemBufferBytes,
       );
 
-      // Prime the PDH rate counter with an initial baseline collection
-      _pdhCollectQueryData!(scratch.ref.hQuery);
+      // Prime the PDH rate counter with an initial baseline collection and
+      // populate instantaneous memory gauges immediately if available.
+      final primeStatus = _pdhCollectQueryData!(_hQuery);
+      _lastGpuSampleTimeUs = _stopwatch.elapsedMicroseconds;
       _gpuInitialized = true;
+
+      if (primeStatus == 0) {
+        if (_hCounterDedicated != 0) {
+          _lastGpuDedicatedBytes = _readCounterLargeSum(_hCounterDedicated);
+          if (!_gpuInitialized || _gpuItemBuffer == null) return;
+        }
+        if (_hCounterShared != 0) {
+          _lastGpuSharedBytes = _readCounterLargeSum(_hCounterShared);
+        }
+      }
     } catch (_) {
       _disposeGpu();
+    } finally {
+      if (outHandle.address != 0) {
+        free(outHandle.cast());
+      }
     }
   }
 
-  Pointer<PROCESS_MEMORY_COUNTERS_EX2> get _memCountersPtr =>
-      Pointer<PROCESS_MEMORY_COUNTERS_EX2>.fromAddress(
-        _buffer!.address + sizeOf<Uint64>() * 4,
-      );
-
   int _getCurrentCpuTimeUs() {
-    final buf = _buffer;
-    if (buf == null || buf.address == 0) return -1;
+    final timesPtr = _cpuTimesPtr;
+    if (timesPtr == null || timesPtr.address == 0) return -1;
 
-    final timesPtr = buf.cast<Uint64>();
     final result = _getProcessTimes!(
       _currentProcessHandle,
       timesPtr,
@@ -332,21 +396,31 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
     if (result == 0) return -1;
 
     // Convert 100-nanosecond units to microseconds
-    return (buf.ref.kernelTime + buf.ref.userTime) ~/ 10;
+    final kernelTime = timesPtr[2];
+    final userTime = timesPtr[3];
+    return (kernelTime + userTime) ~/ 10;
   }
 
   int _lastMemorySampleTimeUs = 0;
 
-  bool _updateMemoryCounters() {
-    if (!_initialized || _buffer == null) return false;
+  bool _updateMemoryCounters({bool force = false}) {
+    final memPtr = _memCountersPtr;
+    if (_disposed || !_initialized || memPtr == null || memPtr.address == 0) {
+      return false;
+    }
     final now = _stopwatch.elapsedMicroseconds;
-    if (_lastMemorySampleTimeUs > 0 && now - _lastMemorySampleTimeUs < 10000) {
+    if (!force &&
+        _lastMemorySampleTimeUs > 0 &&
+        now - _lastMemorySampleTimeUs < 10000) {
       return true;
     }
-    final memPtr = _memCountersPtr;
-    final cbSize = sizeOf<PROCESS_MEMORY_COUNTERS_EX2>();
-    memPtr.ref.cb = cbSize;
-    if (_getProcessMemoryInfo!(_currentProcessHandle, memPtr, cbSize) != 0) {
+    memPtr.ref.cb = _memCountersCbSize;
+    if (_getProcessMemoryInfo!(
+          _currentProcessHandle,
+          memPtr,
+          _memCountersCbSize,
+        ) !=
+        0) {
       _lastMemorySampleTimeUs = now;
       return true;
     }
@@ -354,7 +428,7 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
   }
 
   bool _resetCpu() {
-    if (!Platform.isWindows || !_initialized) return false;
+    if (_disposed || !Platform.isWindows || !_initialized) return false;
     final currentTimeUs = _stopwatch.elapsedMicroseconds;
     final currentCpuTimeUs = _getCurrentCpuTimeUs();
     if (currentCpuTimeUs < 0) return false;
@@ -365,27 +439,32 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
   }
 
   void _resetGpu() {
-    final scratch = _gpuScratchPtr;
-    if (!_gpuInitialized || scratch == null) return;
-    _pdhCollectQueryData?.call(scratch.ref.hQuery);
+    if (_disposed || !_gpuInitialized || _hQuery == 0) return;
+    _pdhCollectQueryData?.call(_hQuery);
     _lastGpuSampleTimeUs = _stopwatch.elapsedMicroseconds;
   }
 
   @override
   void resetBaseline() {
+    if (_disposed || !_initialized) return;
+    _lastCpuUsage = 0.0;
+    _lastGpuUsage = 0.0;
+    _lastGpuDedicatedBytes = 0;
+    _lastGpuSharedBytes = 0;
+    _lastMemorySampleTimeUs = 0;
     _resetCpu();
     _resetGpu();
   }
 
   double _getCpuUsage() {
-    if (!Platform.isWindows || !_initialized) return 0.0;
+    if (_disposed || !Platform.isWindows || !_initialized) return 0.0;
 
     final currentTimeUs = _stopwatch.elapsedMicroseconds;
     final deltaTimeUs = currentTimeUs - _lastCpuSampleTimeUs;
 
     if (deltaTimeUs >= _minSampleWindowUs) {
       final currentCpuTimeUs = _getCurrentCpuTimeUs();
-      if (currentCpuTimeUs < _lastCpuTimeUs) {
+      if (currentCpuTimeUs < 0 || currentCpuTimeUs < _lastCpuTimeUs) {
         return _lastCpuUsage;
       }
 
@@ -401,66 +480,93 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
     return _lastCpuUsage;
   }
 
-  double _readCounterSum(int hCounter) {
-    if (hCounter == 0) return 0.0;
-    final scratch = _gpuScratchPtr!;
-    final sizePtr = (scratch.cast<IntPtr>() + 4).cast<Uint32>();
-    final countPtr = sizePtr + 1;
+  int _collectFormattedCounterArray(int hCounter, int formatFlag) {
+    final countsPtr = _pdhCountsPtr;
+    var itemBuffer = _gpuItemBuffer;
+    if (hCounter == 0 || itemBuffer == null || countsPtr == null) return -1;
+
+    final sizePtr = countsPtr;
+    final countPtr = countsPtr + 1;
 
     sizePtr.value = _gpuItemBufferBytes;
     countPtr.value = 0;
 
     int status = _pdhGetFormattedCounterArray!(
       hCounter,
-      _pdhFmtDouble,
+      formatFlag,
       sizePtr,
       countPtr,
-      _gpuItemBuffer!,
+      itemBuffer,
     );
 
     // Dynamically expand buffer if PDH reports PDH_MORE_DATA
     if ((status & 0xFFFFFFFF) == _pdhMoreData) {
-      final requiredBytes = sizePtr.value * 2;
-      if (requiredBytes > _gpuItemBufferBytes &&
-          requiredBytes <= _maxGpuItemBufferBytes) {
-        if (!_reallocateGpuItemBuffer(requiredBytes)) {
-          return 0.0;
+      final needed = sizePtr.value;
+      if (needed > _gpuItemBufferBytes && needed <= _maxGpuItemBufferBytes) {
+        final newSize = math.min(needed * 2, _maxGpuItemBufferBytes);
+        if (!_reallocateGpuItemBuffer(newSize)) {
+          return -1;
         }
+        itemBuffer = _gpuItemBuffer;
+        if (itemBuffer == null) return -1;
         sizePtr.value = _gpuItemBufferBytes;
         countPtr.value = 0;
         status = _pdhGetFormattedCounterArray!(
           hCounter,
-          _pdhFmtDouble,
+          formatFlag,
           sizePtr,
           countPtr,
-          _gpuItemBuffer!,
+          itemBuffer,
         );
       }
     }
 
-    if (status != 0) return 0.0;
+    if (status != 0) return -1;
+    return countPtr.value;
+  }
 
-    final itemCount = countPtr.value;
-    final items = _gpuItemBuffer!;
+  double _readCounterDoubleSum(int hCounter) {
+    final itemCount = _collectFormattedCounterArray(hCounter, _pdhFmtDouble);
+    final itemBuffer = _gpuItemBuffer;
+    if (itemCount <= 0 || itemBuffer == null) return 0.0;
+
     double sum = 0.0;
-
     for (int i = 0; i < itemCount; i++) {
-      final item = (items + i).ref;
-      if (item.cStatus == 0 || item.cStatus == 1) {
-        final val = item.doubleValue;
-        if (!val.isNaN && val > 0.0) {
+      final fmtValue = (itemBuffer + i).ref.fmtValue;
+      if (fmtValue.cStatus == 0 || fmtValue.cStatus == 1) {
+        final val = fmtValue.value.doubleValue;
+        if (val.isFinite && val > 0.0) {
           sum += val;
         }
       }
     }
+    return sum;
+  }
 
+  int _readCounterLargeSum(int hCounter) {
+    final itemCount = _collectFormattedCounterArray(hCounter, _pdhFmtLarge);
+    final itemBuffer = _gpuItemBuffer;
+    if (itemCount <= 0 || itemBuffer == null) return 0;
+
+    int sum = 0;
+    for (int i = 0; i < itemCount; i++) {
+      final fmtValue = (itemBuffer + i).ref.fmtValue;
+      if (fmtValue.cStatus == 0 || fmtValue.cStatus == 1) {
+        final val = fmtValue.value.largeValue;
+        if (val > 0) {
+          sum += val;
+        }
+      }
+    }
     return sum;
   }
 
   void _updateGpuCounters() {
-    if (!Platform.isWindows ||
+    if (_disposed ||
+        !Platform.isWindows ||
         !_gpuInitialized ||
-        _gpuScratchPtr == null ||
+        _hQuery == 0 ||
+        _pdhCountsPtr == null ||
         _gpuItemBuffer == null) {
       return;
     }
@@ -469,46 +575,42 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
     if (currentTimeUs - _lastGpuSampleTimeUs < _minSampleWindowUs) {
       return;
     }
+
+    if (_pdhCollectQueryData!(_hQuery) != 0) return;
     _lastGpuSampleTimeUs = currentTimeUs;
 
-    final scratch = _gpuScratchPtr!;
-    final hQuery = scratch.ref.hQuery;
-    if (_pdhCollectQueryData!(hQuery) != 0) return;
-
-    if (scratch.ref.hCounterUsage != 0) {
-      _lastGpuUsage =
-          _readCounterSum(scratch.ref.hCounterUsage).clamp(0.0, 100.0);
+    if (_hCounterUsage != 0) {
+      _lastGpuUsage = _readCounterDoubleSum(_hCounterUsage).clamp(0.0, 100.0);
+      if (!_gpuInitialized || _gpuItemBuffer == null) return;
     }
-    if (scratch.ref.hCounterDedicated != 0) {
-      _lastGpuDedicatedBytes =
-          _readCounterSum(scratch.ref.hCounterDedicated).toInt();
+    if (_hCounterDedicated != 0) {
+      _lastGpuDedicatedBytes = _readCounterLargeSum(_hCounterDedicated);
+      if (!_gpuInitialized || _gpuItemBuffer == null) return;
     }
-    if (scratch.ref.hCounterShared != 0) {
-      _lastGpuSharedBytes = _readCounterSum(scratch.ref.hCounterShared).toInt();
+    if (_hCounterShared != 0) {
+      _lastGpuSharedBytes = _readCounterLargeSum(_hCounterShared);
     }
   }
 
   bool _reallocateGpuItemBuffer(int newSizeBytes) {
-    final localAlloc = _localAlloc;
-    final localFree = _localFree;
-    final finalizer = _finalizer;
-    if (localAlloc == null || localFree == null || finalizer == null) {
+    final calloc = _calloc;
+    final free = _free;
+    final finalizer = _memFinalizer;
+    if (calloc == null || free == null || finalizer == null) {
+      _disposeGpu();
       return false;
     }
 
     final oldBuf = _gpuItemBuffer;
     if (oldBuf != null && oldBuf.address != 0) {
       finalizer.detach(_gpuItemBufferToken);
-      localFree(oldBuf.cast());
+      free(oldBuf.cast());
       _gpuItemBuffer = null;
     }
 
-    final newBuf = localAlloc(
-      _lmemZeroInit,
-      newSizeBytes,
-    ).cast<PDH_FMT_COUNTERVALUE_ITEM_W>();
+    final newBuf = calloc(1, newSizeBytes).cast<PDH_FMT_COUNTERVALUE_ITEM_W>();
     if (newBuf.address == 0) {
-      _gpuInitialized = false;
+      _disposeGpu();
       return false;
     }
 
@@ -529,67 +631,133 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
 
   @override
   double get gpuUsagePercent {
+    if (_disposed) return 0.0;
     _updateGpuCounters();
     return _lastGpuUsage;
   }
 
   @override
   int get gpuVramBytes {
+    if (_disposed) return 0;
     _updateGpuCounters();
     return _lastGpuDedicatedBytes;
   }
 
   @override
   int get gpuSharedBytes {
+    if (_disposed) return 0;
     _updateGpuCounters();
     return _lastGpuSharedBytes;
   }
 
   @override
   int get rssBytes {
+    if (_disposed) return 0;
     if (!Platform.isWindows || !_initialized) return ProcessInfo.currentRss;
     if (!_updateMemoryCounters()) return ProcessInfo.currentRss;
-    return _memCountersPtr.ref.workingSetSize;
+    return _memCountersPtr!.ref.workingSetSize;
   }
 
   @override
   int get privateBytes {
+    if (_disposed) return 0;
     if (!Platform.isWindows || !_initialized) return ProcessInfo.currentRss;
     if (!_updateMemoryCounters()) return ProcessInfo.currentRss;
-    return _memCountersPtr.ref.privateWorkingSetSize;
+    final mem = _memCountersPtr!.ref;
+    return _supportsMemCountersEx2
+        ? mem.privateWorkingSetSize
+        : mem.workingSetSize;
   }
 
   @override
   int get committedBytes {
+    if (_disposed) return 0;
     if (!Platform.isWindows || !_initialized) return ProcessInfo.currentRss;
     if (!_updateMemoryCounters()) return ProcessInfo.currentRss;
-    return _memCountersPtr.ref.privateUsage;
+    return _memCountersPtr!.ref.privateUsage;
   }
 
   @override
-  int get totalSystemRamBytes => _totalSystemRamBytes;
+  int get totalSystemRamBytes => _disposed ? 0 : _totalSystemRamBytes;
+
+  @override
+  ResourceMetrics captureSnapshot() {
+    final now = DateTime.now();
+    if (_disposed || !_initialized) {
+      return ResourceMetrics(
+        timestamp: now,
+        cpuUsagePercent: 0.0,
+        gpu: null,
+        memory: const MemorySnapshot(
+          private: MemorySize(0),
+          rss: MemorySize(0),
+          committed: MemorySize(0),
+          totalSystem: MemorySize(0),
+        ),
+      );
+    }
+
+    final cpu = _getCpuUsage();
+    _updateGpuCounters();
+
+    final int rss;
+    final int private;
+    final int committed;
+    if (_updateMemoryCounters(force: true)) {
+      final mem = _memCountersPtr!.ref;
+      rss = mem.workingSetSize;
+      private = _supportsMemCountersEx2 ? mem.privateWorkingSetSize : rss;
+      committed = mem.privateUsage;
+    } else {
+      final fallbackRss = ProcessInfo.currentRss;
+      rss = fallbackRss;
+      private = fallbackRss;
+      committed = fallbackRss;
+    }
+
+    return ResourceMetrics(
+      timestamp: now,
+      cpuUsagePercent: cpu,
+      gpu: _gpuInitialized
+          ? GpuSnapshot(
+              usagePercent: _lastGpuUsage,
+              vram: MemorySize(_lastGpuDedicatedBytes),
+              shared: MemorySize(_lastGpuSharedBytes),
+            )
+          : null,
+      memory: MemorySnapshot(
+        private: MemorySize(private),
+        rss: MemorySize(rss),
+        committed: MemorySize(committed),
+        totalSystem: MemorySize(_totalSystemRamBytes),
+      ),
+    );
+  }
 
   void _disposeGpu() {
-    final finalizer = _finalizer;
-    final localFree = _localFree;
+    final finalizer = _memFinalizer;
+    final free = _free;
 
-    final scratch = _gpuScratchPtr;
-    if (scratch != null && scratch.address != 0) {
-      final hQuery = scratch.ref.hQuery;
-      if (hQuery != 0) {
-        _pdhQueryFinalizer?.detach(_pdhQueryToken);
-        _pdhCloseQuery?.call(hQuery);
-        scratch.ref.hQuery = 0;
-      }
-      finalizer?.detach(_gpuScratchToken);
-      localFree?.call(scratch.cast());
-      _gpuScratchPtr = null;
+    if (_hQuery != 0) {
+      _pdhQueryFinalizer?.detach(_pdhQueryToken);
+      _pdhCloseQuery?.call(_hQuery);
+      _hQuery = 0;
+    }
+    _hCounterUsage = 0;
+    _hCounterDedicated = 0;
+    _hCounterShared = 0;
+
+    final countsPtr = _pdhCountsPtr;
+    if (countsPtr != null && countsPtr.address != 0) {
+      finalizer?.detach(_pdhCountsToken);
+      free?.call(countsPtr.cast());
+      _pdhCountsPtr = null;
     }
 
     final items = _gpuItemBuffer;
     if (items != null && items.address != 0) {
       finalizer?.detach(_gpuItemBufferToken);
-      localFree?.call(items.cast());
+      free?.call(items.cast());
       _gpuItemBuffer = null;
     }
 
@@ -598,15 +766,35 @@ final class WinResourceMonitor extends AppResourceMonitorPlatform
 
   @override
   void dispose() {
+    if (_disposed) return;
+    _disposed = true;
+
     _disposeGpu();
 
-    final buf = _buffer;
-    if (buf != null && buf.address != 0) {
-      _finalizer?.detach(this);
-      _localFree?.call(buf.cast());
+    final cpuTimes = _cpuTimesPtr;
+    if (cpuTimes != null && cpuTimes.address != 0) {
+      _memFinalizer?.detach(_cpuTimesToken);
+      _free?.call(cpuTimes.cast());
+      _cpuTimesPtr = null;
     }
-    _buffer = null;
+
+    final memCounters = _memCountersPtr;
+    if (memCounters != null && memCounters.address != 0) {
+      _memFinalizer?.detach(_memCountersToken);
+      _free?.call(memCounters.cast());
+      _memCountersPtr = null;
+    }
+
     _stopwatch.stop();
     _initialized = false;
+    _totalSystemRamBytes = 0;
+    _lastCpuTimeUs = 0;
+    _lastCpuSampleTimeUs = 0;
+    _lastCpuUsage = 0.0;
+    _lastGpuSampleTimeUs = 0;
+    _lastGpuUsage = 0.0;
+    _lastGpuDedicatedBytes = 0;
+    _lastGpuSharedBytes = 0;
+    _lastMemorySampleTimeUs = 0;
   }
 }

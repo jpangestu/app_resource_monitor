@@ -67,9 +67,14 @@ void main() async {
   // Reset baseline right before starting the task
   monitor.resetBaseline();
 
-  // Simulate a quick task
-  final list = List<int>.generate(1000000, (i) => i * 2);
-  final sum = list.fold<int>(0, (prev, elem) => prev + (elem % 10));
+  // Simulate a ~150ms CPU-bound task so CPU utilization is observable
+  final workStopwatch = Stopwatch()..start();
+  var sum = 0;
+  while (workStopwatch.elapsedMilliseconds < 150) {
+    for (var i = 0; i < 10000; i++) {
+      sum = (sum + i * 3) & 0xFFFFFF;
+    }
+  }
 
   final benchmark = monitor.snapshot();
   print('Workload finished: sum modulo = $sum');

@@ -1,6 +1,6 @@
 # app_resource_monitor
 
-A lightweight Dart package to monitor your app's own **CPU**, **GPU**, and **RAM** usage; windows only for now.
+A lightweight Dart package to monitor your app's own **CPU**, **GPU**, and **RAM** usage; Windows only for now.
 
 Calls Windows `kernel32.dll` and `pdh.dll` via `dart:ffi`.
 
@@ -13,11 +13,12 @@ Calls Windows `kernel32.dll` and `pdh.dll` via `dart:ffi`.
   * **Usage:** GPU utilization percentages.
   * **VRAM:** Dedicated VRAM usage.
   * **Shared:** Shared system memory (RAM) used by the GPU.
+  * Returns `null` for `snapshot.gpu` when GPU performance counters are unavailable.
 * **RAM:**
   * **Private:** Physical memory used exclusively by your app.
   * **RSS:** Physical memory used by your app and shared system DLLs that your app uses.
   * **Committed:** Virtual memory allocated by the OS for your app.
-* **`ResourceSnapshot` & `stream()`:** Point-in-time snapshots and reactive streaming.
+* **`ResourceMetrics` & `stream()`:** Point-in-time snapshots and reactive streaming.
 
 ---
 
@@ -41,7 +42,7 @@ void main() {
 
   print('CPU  : ${snapshot.cpuUsagePercent.toStringAsFixed(1)}%');
   print('GPU  : ${snapshot.gpu != null ? "${snapshot.gpu!.usagePercent.toStringAsFixed(1)}%" : "N/A"}');
-  print('VRAM : ${snapshot.gpu.vram?.format() ?? "N/A"}');
+  print('VRAM : ${snapshot.gpu?.vram.format() ?? "N/A"}');
   print('RAM  : ${snapshot.memory.private.format()} (${snapshot.memory.usagePercent.toStringAsFixed(1)}%)');
   print('RSS  : ${snapshot.memory.rss.format()}');
 }
@@ -61,7 +62,7 @@ void main() async {
   ).listen((snapshot) {
     print(
       'CPU: ${snapshot.cpuUsagePercent.toStringAsFixed(1)}% | '
-      'VRAM: ${snapshot.gpu.vram?.format() ?? "N/A"} | '
+      'VRAM: ${snapshot.gpu?.vram.format() ?? "N/A"} | '
       'RAM: ${snapshot.memory.private.format()}',
     );
   });
@@ -79,15 +80,15 @@ If you only need a single metric without allocating a snapshot:
 final monitor = AppResourceMonitor.instance;
 
 // Format into auto-scaled human-readable text:
-print('Private RAM  : ${monitor.privateRam.format()}');
-print('VRAM         : ${monitor.gpu.vram.format()}');
+print('Private RAM  : ${monitor.private.format()}');
+print('VRAM         : ${monitor.gpuVram.format()}');
 print('System RAM   : ${monitor.totalSystemRam.format()}');
 
 // Or get direct numerical values:
-print('RAM in MB    : ${monitor.privateRam.mb.toStringAsFixed(1)} MB');
-print('VRAM in MB   : ${monitor.gpu.vram.mb.toStringAsFixed(1)} MB');
+print('RAM in MB    : ${monitor.private.mb.toStringAsFixed(1)} MB');
+print('VRAM in MB   : ${monitor.gpuVram.mb.toStringAsFixed(1)} MB');
 print('System in GB : ${monitor.totalSystemRam.gb.toStringAsFixed(1)} GB');
-print('Raw Bytes    : ${monitor.privateRam.bytes} B');
+print('Raw Bytes    : ${monitor.private.bytes} B');
 ```
 
 ---
@@ -103,13 +104,42 @@ import 'package:test/test.dart';
 class MockPlatform extends AppResourceMonitorPlatform {
   @override
   double get cpuUsagePercent => 25.0;
-  // implement other getters as needed...
+
+  @override
+  double get gpuUsagePercent => 10.0;
+
+  @override
+  int get gpuVramBytes => 64 * 1024 * 1024;
+
+  @override
+  int get gpuSharedBytes => 16 * 1024 * 1024;
+
+  @override
+  int get privateBytes => 128 * 1024 * 1024;
+
+  @override
+  int get rssBytes => 160 * 1024 * 1024;
+
+  @override
+  int get committedBytes => 140 * 1024 * 1024;
+
+  @override
+  int get totalSystemRamBytes => 16 * 1024 * 1024 * 1024;
+
+  @override
+  void resetBaseline() {}
+
+  @override
+  void dispose() {}
 }
 
 void main() {
   test('test resource monitoring', () {
+    final previous = AppResourceMonitorPlatform.instance;
+    addTearDown(() => AppResourceMonitorPlatform.instance = previous);
+
     AppResourceMonitorPlatform.instance = MockPlatform();
-    expect(AppResourceMonitor.snapshot().cpu, equals(25.0));
+    expect(AppResourceMonitor.snapshot().cpuUsagePercent, equals(25.0));
   });
 }
 ```
